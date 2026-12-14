@@ -588,7 +588,7 @@ def solve_part_I(expansion_num=2, show=False, summary_limit=8):
     return length
 
 if __name__ == "__main__":
-    result_1 = solve_part_I(expansion_num=3, show=True)
+    result_1 = solve_part_I(expansion_num=8, show=False)
     print(result_1)
 
 
