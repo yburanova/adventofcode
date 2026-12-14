@@ -2,6 +2,7 @@ from collections import namedtuple
 from collections import deque
 from time import perf_counter
 from heapq import heappop, heappush
+from itertools import islice
 import pygame
 
 filepath = "day12_test.txt"
@@ -17,7 +18,8 @@ colors = {
 }
 
 def load_data():
-    all_lines = [line.strip() for line in open(filepath)]
+    with open(filepath) as source:
+        all_lines = [line.strip() for line in source]
     rooms = {}
     room = None
     recursive = {}
@@ -53,7 +55,7 @@ def load_data():
 
     return rooms
 
-def visualize(path, field, ignored_keys, ignored_positions, cell_size=3):
+def visualize(path, field, cell_size=3):
     positions = {'.': field, '!': path}
     pygame.init()
     colors = {"#": (0, 0, 0), ".": (255, 181, 221), "!": (148, 0, 138)}
@@ -69,11 +71,10 @@ def visualize(path, field, ignored_keys, ignored_positions, cell_size=3):
 
     initial_size = cell_size = max(2, cell_size)
     path = positions.get('!', [])
-    walkable = positions.get('.', [])
     if path:
         focus_y, focus_x = path[0]
     else:
-        start = next(iter_start_states(field, ignored_keys, ignored_positions), None)
+        start = next(iter_start_states(field), None)
         if start is None:
             focus_y = focus_x = 0
         else:
@@ -132,7 +133,7 @@ def visualize(path, field, ignored_keys, ignored_positions, cell_size=3):
                 color = colors.get(symbol, (255, 0, 0))
                 if isinstance(points, ImplicitField):
                     visible = iter_visible_cells(
-                        field, ignored_keys, ignored_positions, top, left, bottom, right
+                        field, top, left, bottom, right
                     )
                 else:
                     visible = points
@@ -218,7 +219,7 @@ class ImplicitField:
                         remaining - 1
                     ))
 
-def iter_visible_cells(field, ignored_keys, ignored_positions, top, left, bottom, right):
+def iter_visible_cells(field, top, left, bottom, right):
     size = field.cell_size
     top, left = max(0, top), max(0, left)
     bottom = min(field.size * size, bottom)
@@ -228,10 +229,8 @@ def iter_visible_cells(field, ignored_keys, ignored_positions, top, left, bottom
 
     for room_y in range(top // size, (bottom - 1) // size + 1):
         for room_x in range(left // size, (right - 1) // size + 1):
-            if (room_y, room_x) in ignored_positions:
-                continue
             symbol = field.get_symbol_at(room_y, room_x)
-            if symbol is None or symbol in ignored_keys:
+            if symbol is None:
                 continue
             for dy, dx in field.rooms[symbol].mundane.get('.', []):
                 y, x = room_y * size + dy, room_x * size + dx
@@ -282,207 +281,214 @@ def build_room_graphs(rooms, cell_size, keep_paths=False):
     return graphs, paths
 
 
-def iter_start_states(field, ignored_keys, ignored_positions):
+def iter_start_states(field):
     for room_y in range(field.size):
-        if (room_y, 0) in ignored_positions:
-            continue
         symbol = field.get_symbol_at(room_y, 0)
-        if symbol is None or symbol in ignored_keys:
+        if symbol is None:
             continue
         for y, x in field.rooms[symbol].mundane.get('.', []):
             if x == 0:
                 yield room_y, 0, y, x
 
 
-def iter_room_moves(field, graphs, ignored_keys, ignored_positions, state):
-    room_y, room_x, y, x = state
-    symbol = field.get_symbol_at(room_y, room_x)
-    for (end_y, end_x), distance in graphs[symbol][(y, x)].items():
-        yield (room_y, room_x, end_y, end_x), distance
+class RecursiveBlocks:
+    """Build weighted room summaries one recursion step at a time."""
 
-    size = field.cell_size
-    for dy, dx in [(1, 0), (-1, 0), (0, 1), (0, -1)]:
-        ny, nx = y + dy, x + dx
-        if 0 <= ny < size and 0 <= nx < size:
-            continue
-        neighbor = (room_y + dy, room_x + dx)
-        if neighbor in ignored_positions:
-            continue
-        neighbor_symbol = field.get_symbol_at(*neighbor)
-        if neighbor_symbol is None or neighbor_symbol in ignored_keys:
-            continue
-        entrance = (ny % size, nx % size)
-        if entrance in graphs[neighbor_symbol]:
-            yield (*neighbor, *entrance), 1
+    def __init__(self, rooms, cell_size, keep_paths=False):
+        self.rooms = rooms
+        self.cell_size = cell_size
+        self.keep_paths = keep_paths
+        graphs, self.local_paths = build_room_graphs(rooms, cell_size, keep_paths)
+        self.graphs = {(symbol, 0): graph for symbol, graph in graphs.items()}
+        self.level = 0
+        self.templates = {
+            key: {position: symbol
+                  for symbol, positions in room.recursive.items()
+                  for position in positions}
+            for key, room in rooms.items()
+        }
+        self.parents = {}
+        self.boundaries = {}
+
+    def boundary(self, symbol, level):
+        key = (symbol, level)
+        if key in self.boundaries:
+            return self.boundaries[key]
+        if level == 0:
+            self.boundaries[key] = frozenset(self.graphs[(symbol, 0)])
+            return self.boundaries[key]
+
+        child_size = self.cell_size ** level
+        size = child_size * self.cell_size
+        boundary = set()
+        for (row, col), child in self.templates[symbol].items():
+            if row not in (0, self.cell_size - 1) and col not in (0, self.cell_size - 1):
+                continue
+            for y, x in self.boundary(child, level - 1):
+                y, x = row * child_size + y, col * child_size + x
+                if y in (0, size - 1) or x in (0, size - 1):
+                    boundary.add((y, x))
+        self.boundaries[key] = frozenset(boundary)
+        return self.boundaries[key]
+
+    def moves(self, symbol, level, position):
+        child_size = self.cell_size ** level
+        y, x = position
+        row, local_y = divmod(y, child_size)
+        col, local_x = divmod(x, child_size)
+        child = self.templates[symbol][(row, col)]
+        routes = self.routes(child, level - 1, (local_y, local_x))
+        for (end_y, end_x), cost in routes.items():
+            yield (row * child_size + end_y, col * child_size + end_x), cost
+
+        for dy, dx in [(1, 0), (-1, 0), (0, 1), (0, -1)]:
+            ny, nx = local_y + dy, local_x + dx
+            if 0 <= ny < child_size and 0 <= nx < child_size:
+                continue
+            neighbor = self.templates[symbol].get((row + dy, col + dx))
+            entrance = (ny % child_size, nx % child_size)
+            if neighbor is not None and entrance in self.boundary(neighbor, level - 1):
+                yield (y + dy, x + dx), 1
+
+    def routes(self, symbol, level, start):
+        return self.graphs[(symbol, level)][start]
+
+    def summarize(self, level, log=False, preview_limit=8):
+        if log:
+            print("Recursion step 0: mundane room summaries", flush=True)
+            for symbol in self.rooms:
+                print_room_summary(symbol, 0, self.cell_size,
+                                   self.graphs[(symbol, 0)], preview_limit)
+
+        for step in range(self.level + 1, level + 1):
+            started = perf_counter()
+            size = self.cell_size ** (step + 1)
+            if log:
+                print(f"Recursion step {step}: combining step {step - 1} summaries", flush=True)
+            for symbol in self.rooms:
+                graph = {
+                    start: self.calculate_routes(symbol, step, start)
+                    for start in self.boundary(symbol, step)
+                }
+                self.graphs[(symbol, step)] = graph
+                if log:
+                    print_room_summary(symbol, step, size, graph, preview_limit)
+            self.level = step
+            if log:
+                print(f"Completed recursion step {step} in {perf_counter() - started:.3f}s", flush=True)
+
+    def calculate_routes(self, symbol, level, start):
+        # All child weights already exist at level - 1.
+        targets = set(self.boundary(symbol, level)) - {start}
+        distances = {start: 0}
+        queue = [(0, start)]
+        result = {}
+        parent = {start: None} if self.keep_paths else None
+        while queue and targets:
+            distance, position = heappop(queue)
+            if distance != distances[position]:
+                continue
+            if position in targets:
+                targets.remove(position)
+                result[position] = distance
+            for neighbor, cost in self.moves(symbol, level, position):
+                next_distance = distance + cost
+                if next_distance < distances.get(neighbor, float('inf')):
+                    distances[neighbor] = next_distance
+                    if parent is not None:
+                        parent[neighbor] = position
+                    heappush(queue, (next_distance, neighbor))
+        if parent is not None:
+            self.parents[(symbol, level, start)] = parent
+        return result
+
+    def expand_path(self, symbol, level, start, end):
+        if start == end:
+            return [start]
+        if level == 0:
+            return self.local_paths[(symbol, start, end)]
+
+        self.routes(symbol, level, start)
+        parent = self.parents[(symbol, level, start)]
+        route = trace_route(parent, end)
+        return self.expand_route(symbol, level, route)
+
+    def expand_route(self, symbol, level, route):
+        path = [route[0]]
+        if level == 0:
+            for start, end in zip(route, route[1:]):
+                path.extend(self.local_paths[(symbol, start, end)][1:])
+            return path
+
+        child_size = self.cell_size ** level
+        for first, last in zip(route, route[1:]):
+            row, y = divmod(first[0], child_size)
+            col, x = divmod(first[1], child_size)
+            end_row, end_y = divmod(last[0], child_size)
+            end_col, end_x = divmod(last[1], child_size)
+            if (row, col) == (end_row, end_col):
+                child = self.templates[symbol][(row, col)]
+                local_path = self.expand_path(child, level - 1, (y, x), (end_y, end_x))
+                path.extend((row * child_size + dy, col * child_size + dx)
+                            for dy, dx in local_path[1:])
+            else:
+                path.append(last)
+        return path
 
 
-def reconstruct_path(field, parent, state, local_paths):
+def trace_route(parent, state):
     route = []
     while state is not None:
         route.append(state)
         state = parent[state]
-    route.reverse()
-    size = field.cell_size
-    room_y, room_x, y, x = route[0]
-    path = [(room_y * size + y, room_x * size + x)]
-
-    for start, end in zip(route, route[1:]):
-        room_y, room_x, y, x = end
-        if start[:2] == end[:2]:
-            symbol = field.get_symbol_at(room_y, room_x)
-            local_path = local_paths[(symbol, start[2:], end[2:])]
-            path.extend((room_y * size + dy, room_x * size + dx)
-                        for dy, dx in local_path[1:])
-        else:
-            path.append((room_y * size + y, room_x * size + x))
-    return path
+    return route[::-1]
 
 
-def walk_maze(field, graphs, ignored_keys, ignored_positions, local_paths=None):
-    distances = {}
-    queue = []
-    parent = {} if local_paths is not None else None
-    for state in iter_start_states(field, ignored_keys, ignored_positions):
-        distances[state] = 0
-        heappush(queue, (0, state))
-        if parent is not None:
-            parent[state] = None
-
-    while queue:
-        distance, state = heappop(queue)
-        if distance != distances[state]:
-            continue
-        room_y, room_x, y, x = state
-        if room_x == field.size - 1 and x == field.cell_size - 1:
-            path = reconstruct_path(field, parent, state, local_paths) if parent is not None else []
-            # Keep the original result: number of cells, rather than edges.
-            return distance + 1, path
-
-        for neighbor, cost in iter_room_moves(
-            field, graphs, ignored_keys, ignored_positions, state
-        ):
-            next_distance = distance + cost
-            if next_distance < distances.get(neighbor, float('inf')):
-                distances[neighbor] = next_distance
-                if parent is not None:
-                    parent[neighbor] = state
-                heappush(queue, (next_distance, neighbor))
-
-    return 0, []
-
-
-def get_ignored_keys(components):
-    return {
-        key
-        for key, groups in components.items()
-        if not any(len(group) >= 2 for group in groups)
-    }
-
-def get_port_components(positions, cell_size):
-    remaining = set(positions)
-    components = []
-    directions = [(1, 0), (-1, 0), (0, 1), (0, -1)]
-
-    while remaining:
-        queue = deque([remaining.pop()])
-        ports = set()
-
-        while queue:
-            y, x = queue.popleft()
-
-            for dy, dx in directions:
-                ny, nx = y + dy, x + dx
-
-                if not (0 <= ny < cell_size and 0 <= nx < cell_size):
-                    ports.add((y, x, dy, dx))
-
-                elif (ny, nx) in remaining:
-                    remaining.remove((ny, nx))
-                    queue.append((ny, nx))
-
-        if ports:
-            components.append(ports)
-
-    return components
-
-def is_open(field, ignored_keys, ignored_positions, ports, room_y, room_x, port):
-    y, x, dy, dx = port
-
-    # Preserve global starting and ending entrances.
-    if room_x == 0 and dx == -1:
-        return True
-    if room_x == field.size - 1 and dx == 1:
-        return True
-
-    neighbor = (room_y + dy, room_x + dx)
-    if neighbor in ignored_positions:
-        return False
-
-    neighbor_key = field.get_symbol_at(*neighbor)
-    if neighbor_key is None or neighbor_key in ignored_keys:
-        return False
-
-    opposite = (
-        (y + dy) % field.cell_size,
-        (x + dx) % field.cell_size,
-        -dy,
-        -dx
+def print_room_summary(symbol, step, size, graph, preview_limit):
+    entries = sorted(graph)
+    path_count = sum(len(routes) for routes in graph.values()) // 2
+    preview_entries = entries if preview_limit is None else entries[:preview_limit]
+    routes = (
+        (start, end, distance)
+        for start in entries
+        for end, distance in sorted(graph[start].items())
+        if start < end
     )
-    return opposite in ports[neighbor_key]
+    preview_paths = list(routes if preview_limit is None else islice(routes, preview_limit))
+    print(f'  Key "{symbol}", step {step}: block {size} x {size}, '
+          f'{len(entries)} entries, {path_count} reachable entry pairs', flush=True)
+    print(f"    Entries (row, column): {preview_entries}"
+          + (" ..." if len(preview_entries) < len(entries) else ""), flush=True)
+    print(f"    Paths (entry, exit, steps): {preview_paths}"
+          + (" ..." if len(preview_paths) < path_count else ""), flush=True)
 
 
-def can_pass(field, components, ignored_keys, ignored_positions, ports, symbol, y, x):
-    return any(
-        sum(
-            is_open(field, ignored_keys, ignored_positions, ports, y, x, port)
-            for port in group
-        ) >= 2
-        for group in components[symbol]
-    )
-
-
-def get_ignored_positions(field, components, ignored_keys):
-    directions = [(1, 0), (-1, 0), (0, 1), (0, -1)]
-    ignored_positions = set()
-
-    # All available ports for each room type.
-    ports = {
-        key: set().union(*groups)
-        for key, groups in components.items()
-    }
-
-    # Evaluate rooms one at a time without storing the field.
-    for symbol, y, x in field.iter_rooms(ignored_keys):
-        if (y, x) in ignored_positions:
+def walk_maze(blocks, level):
+    """Select the shortest left-to-right route from the finished T summary."""
+    blocks.summarize(level)
+    graph = blocks.graphs[('T', level)]
+    max_x = blocks.cell_size ** (level + 1) - 1
+    best = None
+    for start, routes in graph.items():
+        if start[1] != 0:
             continue
+        if start[1] == max_x:
+            best = (0, start, start)
+            break
+        for end, distance in routes.items():
+            if end[1] == max_x and (best is None or distance < best[0]):
+                best = (distance, start, end)
+    if best is None:
+        return 0, []
+    distance, start, end = best
+    path = blocks.expand_path('T', level, start, end) if blocks.keep_paths else []
+    return distance, path
 
-        pending = [(y, x)]
 
-        # Propagate exclusions to neighboring rooms.
-        while pending:
-            room_y, room_x = pending.pop()
-            position = (room_y, room_x)
-
-            if position in ignored_positions:
-                continue
-
-            key = field.get_symbol_at(room_y, room_x)
-            if key is None or key in ignored_keys:
-                continue
-
-            if can_pass(field, components, ignored_keys, ignored_positions,
-                        ports, key, room_y, room_x):
-                continue
-
-            ignored_positions.add(position)
-
-            # Removing a room may block its neighbors.
-            for dy, dx in directions:
-                pending.append((room_y + dy, room_x + dx))
-
-    return ignored_positions
-
-def solve_part_I(expansion_num=2, show=False):
+def solve_part_I(expansion_num=2, show=False, summary_limit=8):
+    """Build and report each recursion step; summary_limit=None prints every route."""
+    if expansion_num < 0:
+        raise ValueError("expansion_num must be nonnegative")
     started = perf_counter()
     step_started = perf_counter()
     rooms = load_data()
@@ -495,50 +501,32 @@ def solve_part_I(expansion_num=2, show=False):
         for y, x in positions
     ) + 1
 
-    recursed = ImplicitField(rooms, cell_size, expansion_num)
-    print(f"Created implicit field in {perf_counter() - step_started:.3f}s", flush=True)
+    level = expansion_num + 1
+    blocks = RecursiveBlocks(rooms, cell_size, keep_paths=show)
+    print(f"Prepared room templates in {perf_counter() - step_started:.3f}s", flush=True)
+    print(f"Recursive levels: {level}; maze side: {cell_size ** (level + 1)}")
 
     step_started = perf_counter()
-    components = {
-        key: get_port_components(
-            room.mundane.get('.', []),
-            cell_size
-        )
-        for key, room in rooms.items()
-    }
-
-    ignored_keys = get_ignored_keys(components)
-    print(f"Analyzed room connections in {perf_counter() - step_started:.3f}s", flush=True)
-    print(f"Ignored keys: {ignored_keys}")
+    blocks.summarize(level, log=True, preview_limit=summary_limit)
+    print(f"Built recursive summaries in {perf_counter() - step_started:.3f}s", flush=True)
 
     step_started = perf_counter()
-    ignored_positions = get_ignored_positions(
-        recursed, components, ignored_keys
-    )
-    print(f"Found {len(ignored_positions)} ignored positions in {perf_counter() - step_started:.3f}s", flush=True)
-
-    step_started = perf_counter()
-    graphs, local_paths = build_room_graphs(rooms, cell_size, keep_paths=show)
-    print(f"Precomputed room distances in {perf_counter() - step_started:.3f}s", flush=True)
-
-    step_started = perf_counter()
-    length, path = walk_maze(
-        recursed, graphs, ignored_keys, ignored_positions,
-        local_paths if show else None
-    )
-    print(f"Found path in {perf_counter() - step_started:.3f}s", flush=True)
+    length, path = walk_maze(blocks, level)
+    print(f"Selected final T route in {perf_counter() - step_started:.3f}s", flush=True)
     print(f"Total solve time: {perf_counter() - started:.3f}s", flush=True)
 
     if show:
         step_started = perf_counter()
-        visualize(path, recursed, ignored_keys, ignored_positions)
+        field = ImplicitField(rooms, cell_size, expansion_num)
+        visualize(path, field)
         print(f"Visualization open for {perf_counter() - step_started:.3f}s", flush=True)
 
     print(f"Path length: {length}")
     return length
 
-result_1 = solve_part_I(expansion_num=2, show=True)
-print(result_1)
+if __name__ == "__main__":
+    result_1 = solve_part_I(expansion_num=8, show=True)
+    print(result_1)
 
 
 # def solve_part_II():
