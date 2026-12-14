@@ -5,7 +5,7 @@ from heapq import heappop, heappush
 from itertools import islice
 import pygame
 
-filepath = "day12_test.txt"
+filepath = "day12.txt"
 
 Room = namedtuple('Room', 'recursive mundane')
 
@@ -238,9 +238,51 @@ def iter_visible_cells(field, top, left, bottom, right):
                     yield y, x
 
 
+def prune_block(graph, boundary, size):
+    """Keep routes between outside ports, including two ports at a corner."""
+    boundary = set(boundary)
+    original_nodes, original_entries = len(graph), len(boundary)
+    pending = deque(node for node, edges in graph.items()
+                    if node not in boundary and len(edges) <= 1)
+    while pending:
+        node = pending.popleft()
+        if node not in graph or node in boundary or len(graph[node]) > 1:
+            continue
+        for neighbor in graph.pop(node):
+            graph[neighbor].pop(node)
+            if neighbor not in boundary and len(graph[neighbor]) <= 1:
+                pending.append(neighbor)
+
+    remaining = set(graph)
+    while remaining:
+        start = remaining.pop()
+        component = {start}
+        pending = [start]
+        outside_ports = 0
+        while pending:
+            node = pending.pop()
+            if node in boundary:
+                y, x = node
+                outside_ports += sum((y == 0, y == size - 1,
+                                      x == 0, x == size - 1))
+            for neighbor in graph[node]:
+                if neighbor in remaining:
+                    remaining.remove(neighbor)
+                    component.add(neighbor)
+                    pending.append(neighbor)
+        if outside_ports < 2:
+            for node in component:
+                del graph[node]
+            boundary.difference_update(component)
+
+    stats = (original_nodes - len(graph), original_entries - len(boundary))
+    return graph, frozenset(boundary), stats
+
+
 def build_room_graphs(rooms, cell_size, keep_paths=False):
     graphs = {}
     paths = {}
+    pruning = {}
     directions = [(1, 0), (-1, 0), (0, 1), (0, -1)]
 
     for symbol, room in rooms.items():
@@ -249,6 +291,12 @@ def build_room_graphs(rooms, cell_size, keep_paths=False):
             (y, x) for y, x in walkable
             if y in (0, cell_size - 1) or x in (0, cell_size - 1)
         }
+        adjacency = {
+            (y, x): {(y + dy, x + dx): 1 for dy, dx in directions
+                     if (y + dy, x + dx) in walkable}
+            for y, x in walkable
+        }
+        adjacency, boundary, pruning[symbol] = prune_block(adjacency, boundary, cell_size)
         graph = {}
         for start in boundary:
             queue = deque([start])
@@ -256,9 +304,8 @@ def build_room_graphs(rooms, cell_size, keep_paths=False):
             parent = {start: None} if keep_paths else None
             while queue:
                 y, x = queue.popleft()
-                for dy, dx in directions:
-                    neighbor = (y + dy, x + dx)
-                    if neighbor in walkable and neighbor not in distances:
+                for neighbor in adjacency[(y, x)]:
+                    if neighbor not in distances:
                         distances[neighbor] = distances[(y, x)] + 1
                         if keep_paths:
                             parent[neighbor] = (y, x)
@@ -278,7 +325,7 @@ def build_room_graphs(rooms, cell_size, keep_paths=False):
                     paths[(symbol, start, end)] = local_path[::-1]
         graphs[symbol] = graph
 
-    return graphs, paths
+    return graphs, paths, pruning
 
 
 def iter_start_states(field):
@@ -298,7 +345,8 @@ class RecursiveBlocks:
         self.rooms = rooms
         self.cell_size = cell_size
         self.keep_paths = keep_paths
-        graphs, self.local_paths = build_room_graphs(rooms, cell_size, keep_paths)
+        graphs, self.local_paths, pruning = build_room_graphs(rooms, cell_size, keep_paths)
+        self.pruning = {(symbol, 0): stats for symbol, stats in pruning.items()}
         self.graphs = {(symbol, 0): graph for symbol, graph in graphs.items()}
         self.level = 0
         self.templates = {
@@ -358,7 +406,8 @@ class RecursiveBlocks:
             print("Recursion step 0: mundane room summaries", flush=True)
             for symbol in self.rooms:
                 print_room_summary(symbol, 0, self.cell_size,
-                                   self.graphs[(symbol, 0)], preview_limit)
+                                   self.graphs[(symbol, 0)], preview_limit,
+                                   self.pruning[(symbol, 0)])
 
         for step in range(self.level + 1, level + 1):
             started = perf_counter()
@@ -366,18 +415,30 @@ class RecursiveBlocks:
             if log:
                 print(f"Recursion step {step}: combining step {step - 1} summaries", flush=True)
             for symbol in self.rooms:
+                child_size = self.cell_size ** step
+                nodes = (
+                    (row * child_size + y, col * child_size + x)
+                    for (row, col), child in self.templates[symbol].items()
+                    for y, x in self.boundary(child, step - 1)
+                )
+                adjacency = {node: dict(self.moves(symbol, step, node)) for node in nodes}
+                adjacency, boundary, stats = prune_block(
+                    adjacency, self.boundary(symbol, step), size
+                )
+                self.boundaries[(symbol, step)] = boundary
+                self.pruning[(symbol, step)] = stats
                 graph = {
-                    start: self.calculate_routes(symbol, step, start)
-                    for start in self.boundary(symbol, step)
+                    start: self.calculate_routes(symbol, step, start, adjacency)
+                    for start in boundary
                 }
                 self.graphs[(symbol, step)] = graph
                 if log:
-                    print_room_summary(symbol, step, size, graph, preview_limit)
+                    print_room_summary(symbol, step, size, graph, preview_limit, stats)
             self.level = step
             if log:
                 print(f"Completed recursion step {step} in {perf_counter() - started:.3f}s", flush=True)
 
-    def calculate_routes(self, symbol, level, start):
+    def calculate_routes(self, symbol, level, start, adjacency):
         # All child weights already exist at level - 1.
         targets = set(self.boundary(symbol, level)) - {start}
         distances = {start: 0}
@@ -391,7 +452,7 @@ class RecursiveBlocks:
             if position in targets:
                 targets.remove(position)
                 result[position] = distance
-            for neighbor, cost in self.moves(symbol, level, position):
+            for neighbor, cost in adjacency[position].items():
                 next_distance = distance + cost
                 if next_distance < distances.get(neighbor, float('inf')):
                     distances[neighbor] = next_distance
@@ -444,7 +505,7 @@ def trace_route(parent, state):
     return route[::-1]
 
 
-def print_room_summary(symbol, step, size, graph, preview_limit):
+def print_room_summary(symbol, step, size, graph, preview_limit, pruning=(0, 0)):
     entries = sorted(graph)
     path_count = sum(len(routes) for routes in graph.values()) // 2
     preview_entries = entries if preview_limit is None else entries[:preview_limit]
@@ -457,6 +518,7 @@ def print_room_summary(symbol, step, size, graph, preview_limit):
     preview_paths = list(routes if preview_limit is None else islice(routes, preview_limit))
     print(f'  Key "{symbol}", step {step}: block {size} x {size}, '
           f'{len(entries)} entries, {path_count} reachable entry pairs', flush=True)
+    print(f"    Pruned {pruning[0]} nodes and {pruning[1]} entrances", flush=True)
     print(f"    Entries (row, column): {preview_entries}"
           + (" ..." if len(preview_entries) < len(entries) else ""), flush=True)
     print(f"    Paths (entry, exit, steps): {preview_paths}"
@@ -515,17 +577,18 @@ def solve_part_I(expansion_num=2, show=False, summary_limit=8):
     print(f"Selected final T route in {perf_counter() - step_started:.3f}s", flush=True)
     print(f"Total solve time: {perf_counter() - started:.3f}s", flush=True)
 
+    print(f"Path length: {length}")
+
     if show:
         step_started = perf_counter()
         field = ImplicitField(rooms, cell_size, expansion_num)
         visualize(path, field)
         print(f"Visualization open for {perf_counter() - step_started:.3f}s", flush=True)
 
-    print(f"Path length: {length}")
     return length
 
 if __name__ == "__main__":
-    result_1 = solve_part_I(expansion_num=8, show=True)
+    result_1 = solve_part_I(expansion_num=3, show=True)
     print(result_1)
 
 
