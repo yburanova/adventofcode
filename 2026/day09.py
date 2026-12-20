@@ -281,55 +281,131 @@ def can_go_direction(current_trace):
         return []
 
 
-def find_snake(coords, mainboard, mainboard_size, snake):
-    print(f"Snake length: {len(snake)}")
-    if len(snake) == mainboard_size:
-        return coords == snake[0]
+def fill_trace(coords, trace, mainboard, changes):
+    y, x = coords
+    mainboard[y][x] = trace
+    changes.append(coords)
 
-    if coords in snake:
-        return False
+    for dy, dx, _ in directions:
+        new_y, new_x = y + dy, x + dx
+        if define_border_type(coords, mainboard, (dy, dx)) != '.':
+            continue
 
-    if coords[0] < 0 or coords[1] < 0 or coords[0] >= len(mainboard) or coords[1] >= len(mainboard[0]):
-        return False
+        new_coords = (new_y, new_x)
+        possible_types = find_possible_types(gather_borders(new_coords, mainboard))
+        if not possible_types:
+            return False
+        if len(possible_types) == 1:
+            if not fill_trace(new_coords, possible_types[0], mainboard, changes):
+                return False
+    return True
 
-    current_trace = mainboard[coords[0]][coords[1]]
-    if current_trace != '.':
-        snake.append(coords)
-        directions_to_go = can_go_direction(current_trace)
-        for direction in directions_to_go:
-            new_y = coords[0] + direction[0]
-            new_x = coords[1] + direction[1]
-            if find_snake((new_y, new_x), mainboard, mainboard_size, snake):
+
+def has_short_loop(changes, mainboard, mainboard_size):
+    checked = set()
+    for coords in changes:
+        previous = None
+        current = coords
+        length = 0
+
+        while current not in checked:
+            y, x = current
+            if y < 0 or x < 0 or y >= len(mainboard) or x >= len(mainboard[0]):
+                return True
+            trace = mainboard[y][x]
+            if trace == '.':
+                break
+            if trace == '#':
                 return True
 
-        snake.pop(
-
-        )
-        return False
-
-
-
-    borders = gather_borders(coords, mainboard)
-    possible_types = find_possible_types(borders)
-
-    for type in possible_types:
-        directions_to_go = can_go_direction(type)
-        for direction in directions_to_go:
-            snake.append(coords)
-            orig_type = mainboard[coords[0]][coords[1]]
-            mainboard[coords[0]][coords[1]] = type
-            #print_mainboard(mainboard)
-            new_y = coords[0] + direction[0]
-            new_x = coords[1] + direction[1]
-
-            if find_snake((new_y, new_x), mainboard, mainboard_size, snake):
+            checked.add(current)
+            a, b = get_connections(current, trace)
+            if previous is not None and previous not in (a, b):
                 return True
 
-            snake.pop()
-            mainboard[coords[0]][coords[1]] = orig_type
-
+            previous, current = current, b if a == previous else a
+            length += 1
+            if current == coords and length < mainboard_size:
+                return True
 
     return False
+
+
+def fill_forced_traces(mainboard, mainboard_size):
+    # Try each trace and undo all tiles it forces before trying the next one.
+    changes = 1
+    while changes:
+        changes = 0
+        for y, line in enumerate(mainboard):
+            for x, sign in enumerate(line):
+                if sign != '.':
+                    continue
+
+                coords = (y, x)
+                possible_types = []
+                for trace in find_possible_types(gather_borders(coords, mainboard)):
+                    filled = []
+                    if fill_trace(coords, trace, mainboard, filled):
+                        if not has_short_loop(filled, mainboard, mainboard_size):
+                            possible_types.append(trace)
+
+                    for new_y, new_x in filled:
+                        mainboard[new_y][new_x] = '.'
+
+                if not possible_types:
+                    return False
+                if len(possible_types) == 1:
+                    fill_trace(coords, possible_types[0], mainboard, [])
+                    changes += 1
+
+    return True
+
+
+def find_snake(coords, mainboard, mainboard_size, snake, visited=None):
+    if visited is None:
+        visited = set(snake)
+
+    y, x = coords
+    if y < 0 or x < 0 or y >= len(mainboard) or x >= len(mainboard[0]):
+        return False
+
+    current_trace = mainboard[y][x]
+    if snake and len(snake) == mainboard_size:
+        return coords == snake[0] and snake[-1] in get_connections(coords, current_trace)
+
+    if coords in visited or current_trace == '#':
+        return False
+
+    if current_trace == '.':
+        borders = gather_borders(coords, mainboard)
+        possible_types = find_possible_types(borders)
+    else:
+        possible_types = [current_trace]
+
+    for trace in possible_types:
+        connections = get_connections(coords, trace)
+        if snake and snake[-1] not in connections:
+            continue
+
+        mainboard[y][x] = trace
+        snake.append(coords)
+        visited.add(coords)
+
+        for new_coords in connections:
+            if len(snake) > 1 and new_coords == snake[-2]:
+                continue
+            if find_snake(new_coords, mainboard, mainboard_size, snake, visited):
+                return True
+
+        visited.remove(coords)
+        snake.pop()
+        mainboard[y][x] = current_trace
+
+    return False
+
+
+def get_connections(coords, trace):
+    return [(coords[0] + dy, coords[1] + dx) for dy, dx, _ in can_go_direction(trace)]
 
 
 def solve_part_II():
@@ -340,7 +416,10 @@ def solve_part_II():
     calculate_board(mainboard)
     mainboard_size = sum(1 for line in mainboard for sign in line if sign != '#')
 
-    find_snake((0,0), mainboard, mainboard_size, [])
+    if not fill_forced_traces(mainboard, mainboard_size):
+        return None
+    if not find_snake((0,0), mainboard, mainboard_size, []):
+        return None
 
 
     return print_ticket(mainboard)
@@ -349,5 +428,6 @@ def solve_part_II():
 # result_1 = solve_part_I()
 # print(result_1)
 
-result_2 = solve_part_II()
-print(result_2)
+if __name__ == '__main__':
+    result_2 = solve_part_II()
+    print(result_2)
